@@ -77,7 +77,7 @@ def _png_bytes(img_rgb: np.ndarray) -> bytes:
 
 def test_process_image_returns_chip_as_display_when_bbox_provided(tmp_path):
     """With a real bbox and crop_bbox=False the display image must be the
-    bbox chip — NOT the full image. This is
+    bbox chip resized to the model input — NOT the full image. This is
     the spatial-offset regression."""
     from app.routers.explain_router import process_image
 
@@ -88,19 +88,25 @@ def test_process_image_returns_chip_as_display_when_bbox_provided(tmp_path):
     bbox = [50, 60, 80, 70]  # x, y, w, h — the chip is 80x70 RGB
     theta = 0.0
 
-    display, tensor = asyncio.run(
+    display, tensor, _ = asyncio.run(
         process_image(str(img_path), bbox, theta, crop_bbox=False, model=_miewid_stub(), device="cpu")
     )
 
     # Tensor should always be (1, 3, 440, 440)
     assert tensor.shape == (1, 3, 440, 440)
-    # Display keeps the chip's own size; run_pairx resizes it for PairX.
-    assert display.shape == (70, 80, 3)
+    # Display image should be (440, 440, 3) regardless
+    assert display.shape == (440, 440, 3)
 
+    # Build the expected display: chip from get_chip_from_img -> PIL resize to (440, 440)
     from app.utils.helpers import get_chip_from_img
+    import torchvision.transforms as transforms
 
-    # Display must match the chip, not the full image.
-    np.testing.assert_array_equal(display, get_chip_from_img(img, bbox, theta))
+    chip = get_chip_from_img(img, bbox, theta)
+    expected = np.array(transforms.Resize((440, 440))(Image.fromarray(chip)))
+
+    # Display must match the chip, not the full image. We allow bit-for-bit
+    # equality because both go through the same PIL Resize on the same chip.
+    np.testing.assert_array_equal(display, expected)
 
 
 def test_process_image_returns_full_image_when_no_bbox(tmp_path):
@@ -113,11 +119,13 @@ def test_process_image_returns_full_image_when_no_bbox(tmp_path):
     img_path = tmp_path / "marker.png"
     Image.fromarray(img, mode="RGB").save(img_path)
 
-    display, _ = asyncio.run(
+    display, _, _ = asyncio.run(
         process_image(str(img_path), [0, 0, 0, 0], 0.0, crop_bbox=False, model=_miewid_stub(), device="cpu")
     )
 
-    np.testing.assert_array_equal(display, img)
+    import torchvision.transforms as transforms
+    expected = np.array(transforms.Resize((440, 440))(Image.fromarray(img)))
+    np.testing.assert_array_equal(display, expected)
 
 
 def test_process_image_theta_only_with_sentinel_bbox_does_not_crash(tmp_path):
@@ -129,20 +137,22 @@ def test_process_image_theta_only_with_sentinel_bbox_does_not_crash(tmp_path):
     rotation-only chip path works."""
     from app.routers.explain_router import process_image
     from app.utils.helpers import get_chip_from_img
+    import torchvision.transforms as transforms
 
     img = _make_image_with_marker()
     img_path = tmp_path / "marker.png"
     Image.fromarray(img, mode="RGB").save(img_path)
 
     theta = 0.4
-    display, tensor = asyncio.run(
+    display, tensor, _ = asyncio.run(
         process_image(str(img_path), [0, 0, 0, 0], theta, crop_bbox=False, model=_miewid_stub(), device="cpu")
     )
 
     assert tensor.shape == (1, 3, 440, 440)
     h, w = img.shape[:2]
     expected_chip = get_chip_from_img(img, [0, 0, w, h], theta)
-    np.testing.assert_array_equal(display, expected_chip)
+    expected = np.array(transforms.Resize((440, 440))(Image.fromarray(expected_chip)))
+    np.testing.assert_array_equal(display, expected)
 
 
 def test_process_image_full_frame_bbox_with_rotation_uses_rotated_chip(tmp_path):
@@ -150,6 +160,7 @@ def test_process_image_full_frame_bbox_with_rotation_uses_rotated_chip(tmp_path)
     rotated chip — not the un-rotated full image."""
     from app.routers.explain_router import process_image
     from app.utils.helpers import get_chip_from_img
+    import torchvision.transforms as transforms
 
     img = _make_image_with_marker()
     h, w = img.shape[:2]
@@ -157,12 +168,13 @@ def test_process_image_full_frame_bbox_with_rotation_uses_rotated_chip(tmp_path)
     Image.fromarray(img, mode="RGB").save(img_path)
 
     theta = 0.4
-    display, _ = asyncio.run(
+    display, _, _ = asyncio.run(
         process_image(str(img_path), [0, 0, w, h], theta, crop_bbox=False, model=_miewid_stub(), device="cpu")
     )
 
     expected_chip = get_chip_from_img(img, [0, 0, w, h], theta)
-    np.testing.assert_array_equal(display, expected_chip)
+    expected = np.array(transforms.Resize((440, 440))(Image.fromarray(expected_chip)))
+    np.testing.assert_array_equal(display, expected)
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +235,7 @@ def test_run_pairx_preserves_channel_order_from_explain():
             layer_key="backbone.blocks.3",
             k_lines=0, k_colors=0,
             visualization_type="lines_and_colors",
+            aspects1=[1.0], aspects2=[1.0],
         )
 
     assert len(out) == 1

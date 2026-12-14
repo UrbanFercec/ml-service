@@ -242,21 +242,13 @@ async def process_image(uri, bbox, theta, crop_bbox, model, device):
     # (full-frame, un-rotated) display image.
     if crop_bbox or has_bbox or abs(float(theta)) >= 0.1:
         image = chip
-    # Returned at its own aspect ratio, not squashed to the model input:
-    # run_pairx needs the ratio to un-stretch the visualization
-    # (Wildbook#1748). Downscaled only as far as keeps the short side at the
-    # model input (no detail lost when PairX squashes it) and the long side
-    # within MAX_ASPECT of it, and always a copy, so neither a full frame nor
-    # a view keeping one alive waits for PairX.
-    dh, dw = transformed_image.shape[-2:]
+    # PairX draws in tensor coordinates, so the display is resized straight
+    # to the model input. Its own width:height is returned alongside, so
+    # run_pairx can scale the visualization back to it (Wildbook#1748).
     h, w = image.shape[:2]
-    scale = min(1, max(dh / h, dw / w), dh * MAX_ASPECT / max(h, w))
-    if scale < 1:
-        image = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))),
-                           interpolation=cv2.INTER_AREA)
-    else:
-        image = image.copy()
-    return image, transformed_image.to(device)
+    img_size = tuple(transformed_image.shape[-2:])
+    image = np.array(transforms.Resize(img_size)(Image.fromarray(image)))
+    return image, transformed_image.to(device), w / h
 
 def process_asyncio_result(result):
     """Processes a result of process_image() when it is run via asyncio.
@@ -276,22 +268,15 @@ def process_asyncio_result(result):
         logger.error("Unhandled error preparing an explain image",
                      exc_info=result)
         raise HTTPException(status_code=500, detail="Internal Server Error")
-    image, transform = result
-    return image, transform
+    return result
 
-def resize_to_model_input(image, transformed_image):
-    """PairX draws on the display image in tensor coordinates, so it must be
-    the same size as the model input."""
-    img_size = tuple(transformed_image.shape[-2:])
-    return np.array(transforms.Resize(img_size)(Image.fromarray(image)))
-
-def restore_aspect(half, image, drawn):
+def restore_aspect(half, aspect, drawn):
     """Scale one half of a PairX visualization, drawn on `drawn` (the model
-    input size), back to the aspect ratio of `image`, keeping its height.
-    The ratio is capped at MAX_ASPECT so a degenerate bbox cannot produce an
-    unbounded image."""
-    (h, w), (dh, dw) = image.shape[:2], drawn.shape[:2]
-    ratio = min(max(w / h, 1 / MAX_ASPECT), MAX_ASPECT)
+    input size), back to the chip's width:height `aspect`, keeping its
+    height. The ratio is capped at MAX_ASPECT so a degenerate bbox cannot
+    produce an unbounded image."""
+    dh, dw = drawn.shape[:2]
+    ratio = min(max(aspect, 1 / MAX_ASPECT), MAX_ASPECT)
     width = max(1, round(half.shape[1] * ratio / (dw / dh)))
     return cv2.resize(half, (width, half.shape[0]))
 
@@ -307,7 +292,7 @@ def run_pairx_locked(lock, *args, **kwargs):
 
 
 def run_pairx(imgs1_transformed, imgs2_transformed, imgs1, imgs2, model, layer_key, 
-        k_lines, k_colors, visualization_type):
+        k_lines, k_colors, visualization_type, aspects1, aspects2):
     """Run PAIR-X on provided images with given parameters.
         
         Args:
@@ -330,6 +315,8 @@ def run_pairx(imgs1_transformed, imgs2_transformed, imgs1, imgs2, model, layer_k
                 "lines_and_colors" yields the entire visualization
                 "only_colors" crops out the half to only show the backpropagated relevances.
                 "only_lines" crops out the bottom half to only show the feature matches.
+            aspects1: Width:height of each chip in imgs1, restored after PairX draws
+            aspects2: Width:height of each chip in imgs2
             
         Returns:
             List of completed visualizations
@@ -342,16 +329,13 @@ def run_pairx(imgs1_transformed, imgs2_transformed, imgs1, imgs2, model, layer_k
     if not layer_key in dict(model.named_modules()):
         raise HTTPException(status_code=400, detail="Invalid layer key")
 
-    drawn1 = [resize_to_model_input(i, t) for i, t in zip(imgs1, imgs1_transformed)]
-    drawn2 = [resize_to_model_input(i, t) for i, t in zip(imgs2, imgs2_transformed)]
-
     pairx_imgs = []
     try:
         pairx_imgs = explain(
             torch.cat(imgs1_transformed),
             torch.cat(imgs2_transformed),
-            drawn1,
-            drawn2,
+            imgs1,
+            imgs2,
             model,
             [layer_key],
             k_lines=k_lines,
@@ -363,9 +347,9 @@ def run_pairx(imgs1_transformed, imgs2_transformed, imgs1, imgs2, model, layer_k
             dim_size = imgs1_transformed.shape[0]
             midpoint = dim_size // 2
             first_half = run_pairx(imgs1_transformed[:midpoint], imgs2_transformed[:midpoint], imgs1[:midpoint], imgs2[:midpoint], model,
-                    layer_key, k_lines, k_colors, visualization_type)
+                    layer_key, k_lines, k_colors, visualization_type, aspects1[:midpoint], aspects2[:midpoint])
             second_half = run_pairx(imgs1_transformed[midpoint:], imgs2_transformed[midpoint:], imgs1[midpoint:], imgs2[midpoint:], model,
-                    layer_key, k_lines, k_colors, visualization_type)
+                    layer_key, k_lines, k_colors, visualization_type, aspects1[midpoint:], aspects2[midpoint:])
             return first_half + second_half
         else:
             # The response stays deliberately opaque, so the cause has to go
@@ -384,7 +368,7 @@ def run_pairx(imgs1_transformed, imgs2_transformed, imgs1, imgs2, model, layer_k
         model.zero_grad(set_to_none=True)
     
     toReturn = []
-    for pairx_img, img1, img2, d1, d2 in zip(pairx_imgs, imgs1, imgs2, drawn1, drawn2):
+    for pairx_img, img1, img2, a1, a2 in zip(pairx_imgs, imgs1, imgs2, aspects1, aspects2):
         pairx_height = pairx_img.shape[0] // 2
 
         if visualization_type == "only_lines":
@@ -395,8 +379,8 @@ def run_pairx(imgs1_transformed, imgs2_transformed, imgs1, imgs2, model, layer_k
         # PairX lays the two images side by side at the square model input
         # size; un-stretch each half to its own chip's aspect ratio.
         mid = pairx_img.shape[1] // 2
-        pairx_img = cv2.hconcat([restore_aspect(pairx_img[:, :mid], img1, d1),
-                                 restore_aspect(pairx_img[:, mid:], img2, d2)])
+        pairx_img = cv2.hconcat([restore_aspect(pairx_img[:, :mid], a1, img1),
+                                 restore_aspect(pairx_img[:, mid:], a2, img2)])
 
         # pairx.explain() returns RGB (the JET colormap is converted to RGB
         # in display_image_with_heatmap, and matplotlib's mcolors.to_rgb is
@@ -445,6 +429,8 @@ async def read_items(
     image2s = []
     image1s_transformed = []
     image2s_transformed = []
+    aspect1s = []
+    aspect2s = []
     
     # Fill in missing bbs and thetas with values that result in no cropping
     bb1s = extend_bb_list(body.image1_uris, body.bb1)
@@ -484,22 +470,26 @@ async def read_items(
     
 
     if len(body.image1_uris) == 1:
-        image1, image1_transformed = process_asyncio_result(results1[0])
+        image1, image1_transformed, aspect1 = process_asyncio_result(results1[0])
         for result in results2:
             image1s.append(image1)
             image1s_transformed.append(image1_transformed)
-            image2, image2_transformed = process_asyncio_result(result)
+            aspect1s.append(aspect1)
+            image2, image2_transformed, aspect2 = process_asyncio_result(result)
             image2s.append(image2)
             image2s_transformed.append(image2_transformed)
+            aspect2s.append(aspect2)
     else:
         # Pairing and batch size were validated before the fetch above.
         for i in range(len(body.image1_uris)):
-            image1, image1_transformed = process_asyncio_result(results1[i])
+            image1, image1_transformed, aspect1 = process_asyncio_result(results1[i])
             image1s.append(image1)
             image1s_transformed.append(image1_transformed)
-            image2, image2_transformed = process_asyncio_result(results2[i])
+            aspect1s.append(aspect1)
+            image2, image2_transformed, aspect2 = process_asyncio_result(results2[i])
             image2s.append(image2)
             image2s_transformed.append(image2_transformed)
+            aspect2s.append(aspect2)
 
     # Only apply semaphore to the actual prediction
     async with explain_semaphore:
@@ -520,7 +510,8 @@ async def read_items(
                 run_pairx_locked, model_entry.inference_lock,
                 image1s_transformed, image2s_transformed,
                 image1s, image2s, model, body.layer_key,
-                body.k_lines, body.k_colors, body.visualization_type)
+                body.k_lines, body.k_colors, body.visualization_type,
+                aspect1s, aspect2s)
         else:
             raise HTTPException(status_code=400, detail="Unsupported algorithm.")
     

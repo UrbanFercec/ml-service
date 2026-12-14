@@ -87,7 +87,7 @@ def test_registered_miewid_outside_legacy_allowlist_is_accepted():
     client = _make_client({"miewid-msv4_v3": _miewid()})
     with patch.object(explain_router, "process_image") as pi, \
          patch.object(explain_router, "run_pairx") as rp:
-        pi.return_value = (np.zeros((4, 4, 3), np.uint8), MagicMock())
+        pi.return_value = (np.zeros((4, 4, 3), np.uint8), MagicMock(), 1.0)
         rp.return_value = [np.zeros((4, 4, 3), np.uint8)]
         r = client.post("/explain/", json=_body("miewid-msv4_v3"))
     assert r.status_code == 200, r.text
@@ -145,7 +145,7 @@ def test_batch_path_threads_resolved_instance_to_fetch_and_pairx():
     )
     with patch.object(explain_router, "process_image") as pi, \
          patch.object(explain_router, "run_pairx") as rp:
-        pi.return_value = (np.zeros((4, 4, 3), np.uint8), MagicMock())
+        pi.return_value = (np.zeros((4, 4, 3), np.uint8), MagicMock(), 1.0)
         rp.return_value = [np.zeros((4, 4, 3), np.uint8)] * 2
         r = client.post("/explain/", json=body)
 
@@ -190,7 +190,7 @@ def test_omitted_model_id_uses_configured_default(monkeypatch):
     del payload["model_id"]
     with patch.object(explain_router, "process_image") as pi, \
          patch.object(explain_router, "run_pairx") as rp:
-        pi.return_value = (np.zeros((4, 4, 3), np.uint8), MagicMock())
+        pi.return_value = (np.zeros((4, 4, 3), np.uint8), MagicMock(), 1.0)
         rp.return_value = [np.zeros((4, 4, 3), np.uint8)]
         r = client.post("/explain/", json=payload)
     assert r.status_code == 200, r.text

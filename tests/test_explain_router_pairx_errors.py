@@ -31,7 +31,7 @@ def _run(raises):
     with patch.object(explain_router, "explain", boom):
         return explain_router.run_pairx(
             tensors, tensors, images, images, model,
-            "backbone.blocks.3", 20, 5, "only_colors")
+            "backbone.blocks.3", 20, 5, "only_colors", [1.0], [1.0])
 
 
 def test_pairx_failure_is_logged_with_its_cause(caplog):

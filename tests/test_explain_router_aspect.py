@@ -39,9 +39,9 @@ def _explain(tmp_path, frame, bb1, bb2, vis_type="lines_and_colors"):
     path = tmp_path / "img.png"
     Image.fromarray(frame).save(path)
     model = _miewid_stub()
-    img1, t1 = asyncio.run(explain_router.process_image(
+    img1, t1, a1 = asyncio.run(explain_router.process_image(
         str(path), bb1, 0.0, False, model, "cpu"))
-    img2, t2 = asyncio.run(explain_router.process_image(
+    img2, t2, a2 = asyncio.run(explain_router.process_image(
         str(path), bb2, 0.0, False, model, "cpu"))
 
     fake_model = MagicMock()
@@ -49,8 +49,9 @@ def _explain(tmp_path, frame, bb1, bb2, vis_type="lines_and_colors"):
     with patch.object(explain_router, "explain", _fake_explain):
         [vis] = explain_router.run_pairx(
             [t1], [t2], [img1], [img2], fake_model, "backbone.blocks.3",
-            k_lines=0, k_colors=0, visualization_type=vis_type)
-    return img1, vis
+            k_lines=0, k_colors=0, visualization_type=vis_type,
+            aspects1=[a1], aspects2=[a2])
+    return img1, a1, vis
 
 
 @pytest.mark.parametrize("vis_type, rows", [
@@ -61,7 +62,7 @@ def test_visualization_keeps_chip_aspect_ratio(tmp_path, vis_type, rows):
     frame[:, 180:] = BLUE
 
     # 160x40 red chip (4:1) against a 50x100 blue chip (1:2).
-    _, vis = _explain(tmp_path, frame, [10, 20, 160, 40], [200, 0, 50, 100], vis_type)
+    _, _, vis = _explain(tmp_path, frame, [10, 20, 160, 40], [200, 0, 50, 100], vis_type)
 
     # Height stays at the model input, each half takes its chip's ratio.
     assert vis.shape == (440 * rows, 440 * 4 + 440 // 2, 3)
@@ -72,20 +73,22 @@ def test_visualization_keeps_chip_aspect_ratio(tmp_path, vis_type, rows):
 def test_extreme_bbox_output_width_is_capped(tmp_path):
     frame = np.full((10, 4000, 3), 90, np.uint8)
 
-    img1, vis = _explain(tmp_path, frame, [0, 0, 4000, 1], [0, 0, 4000, 1])
+    _, _, vis = _explain(tmp_path, frame, [0, 0, 4000, 1], [0, 0, 4000, 1])
 
-    assert max(img1.shape[:2]) == 440 * explain_router.MAX_ASPECT
     assert vis.shape == (880, 2 * 440 * explain_router.MAX_ASPECT, 3)
 
 
-def test_large_chip_keeps_short_side_detail(tmp_path):
-    """Downscaling must stop at the model input on the short side; going
-    further throws away detail PairX then stretches back up."""
+def test_large_chip_is_resized_once_and_keeps_its_ratio(tmp_path):
+    """The chip goes straight to the model input, its ratio saved; the
+    visualization half comes back at that ratio."""
     frame = np.full((1000, 3400, 3), 90, np.uint8)
 
-    img1, _ = _explain(tmp_path, frame, [100, 100, 3200, 800], [100, 100, 3200, 800])
+    img1, aspect, vis = _explain(
+        tmp_path, frame, [100, 100, 3200, 800], [100, 100, 3200, 800])
 
-    assert img1.shape[:2] == (440, 1760)
+    assert img1.shape[:2] == (440, 440)
+    assert aspect == 4.0
+    assert vis.shape == (880, 2 * 1760, 3)
 
 
 def test_display_is_a_copy_not_a_view_of_the_frame(tmp_path):
@@ -99,7 +102,7 @@ def test_display_is_a_copy_not_a_view_of_the_frame(tmp_path):
         return real(img, bbox, theta)
 
     with patch.object(explain_router, "get_chip_from_img", recording):
-        display, _ = asyncio.run(explain_router.process_image(
+        display, _, _ = asyncio.run(explain_router.process_image(
             str(path), [10, 20, 50, 40], 0.0, False, _miewid_stub(), "cpu"))
 
     assert not np.shares_memory(display, frames[0])
